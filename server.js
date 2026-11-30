@@ -59,7 +59,6 @@ const { buildVectorIndex: buildCleoVectorIndex } = require('./lib/cleo-rag');
 // DATABASE
 // ---------------------------------------------------------------------------
 const db = new Database(process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.join(__dirname, 'fincapita.sqlite'));
-db.pragma('foreign_keys = ON');
 db.pragma('journal_mode = WAL');
 
 db.exec(`
@@ -1917,8 +1916,14 @@ app.get('*', (req, res, next) => {
     const allRows = db.prepare('SELECT id, title, summary, source_slug FROM articles').all();
     const toDelete = allRows.filter((r) => !isCapitalMarketsArticle(r.title, r.summary, r.source_slug));
     if (toDelete.length) {
+      const delImage = db.prepare('DELETE FROM article_images WHERE article_id = ?');
       const del = db.prepare('DELETE FROM articles WHERE id = ?');
-      const tx = db.transaction((rows) => { for (const r of rows) del.run(r.id); });
+      const tx = db.transaction((rows) => {
+        for (const r of rows) {
+          delImage.run(r.id);
+          del.run(r.id);
+        }
+      });
       tx(toDelete);
       console.log(`[cleanup] purged ${toDelete.length} non-capital-markets rows`);
     }
