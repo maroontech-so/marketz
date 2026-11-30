@@ -59,6 +59,7 @@ const { buildVectorIndex: buildCleoVectorIndex } = require('./lib/cleo-rag');
 // DATABASE
 // ---------------------------------------------------------------------------
 const db = new Database(process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : path.join(__dirname, 'fincapita.sqlite'));
+db.pragma('foreign_keys = ON');
 db.pragma('journal_mode = WAL');
 
 db.exec(`
