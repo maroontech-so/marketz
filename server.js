@@ -34,6 +34,7 @@ const {
   extractImageFromHtml,
   resolveUrl,
   isUsableImage,
+  verifyImageUrl,
   SANITIZE_OPTIONS,
   BROWSER_HEADERS,
 } = require('./lib/extract');
@@ -116,6 +117,9 @@ addColumnIfMissing('articles', 'actual_source_name', 'TEXT');
 addColumnIfMissing('articles', 'compiled_sources', 'TEXT');
 addColumnIfMissing('articles', 'fallback_url', 'TEXT');
 addColumnIfMissing('articles', 'fallback_source_name', 'TEXT');
+addColumnIfMissing('articles', 'image_verified', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('articles', 'image_attempts', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('articles', 'image_error', 'TEXT');
 initVectorTable();
 
 // Publishers routinely ship malformed CSS; jsdom logs a "Could not parse CSS
@@ -572,7 +576,14 @@ async function extractAndStore(row) {
     }
   }
 
-  const finalImg = extracted.imageUrl || row.image_url || null;
+  const imageCandidates = [...new Set([extracted.imageUrl, row.image_url].filter(Boolean))];
+  let finalImg = null;
+  for (const candidate of imageCandidates) {
+    finalImg = await verifyImageUrl(candidate);
+    if (finalImg) break;
+  }
+  const imageVerified = finalImg ? 1 : 0;
+  const imageAttempts = Number(row.image_attempts || 0) + 1;
   const finalSummary = (extracted.metaDescription && (!row.summary || row.summary.length < 50))
     ? extracted.metaDescription
     : row.summary;
@@ -592,6 +603,9 @@ async function extractAndStore(row) {
            reading_time_minutes = ?,
            full_text_status = ?,
            image_url = ?,
+           image_verified = ?,
+           image_attempts = ?,
+           image_error = ?,
            resolved_url = ?,
            actual_source_name = ?,
            summary = COALESCE(?, summary),
@@ -610,6 +624,9 @@ async function extractAndStore(row) {
     extracted.readingTimeMinutes,
     extracted.status,
     finalImg,
+    imageVerified,
+    imageAttempts,
+    imageVerified ? null : 'No verified publisher/article image found',
     extracted.resolvedUrl || row.original_url,
     extracted.actualSourceName || row.source_name,
     finalSummary,
@@ -632,7 +649,7 @@ async function processExtractionQueue(batchSize = QUEUE_BATCH_SIZE) {
   try {
     const rows = db.prepare(`
       SELECT * FROM articles
-       WHERE full_text_status = 'pending'
+       WHERE full_text_status = 'pending' OR (image_verified = 0 AND image_attempts < 5)
        ORDER BY published_at DESC
        LIMIT ?
     `).all(batchSize);
@@ -866,7 +883,7 @@ function handleNews(req, res) {
   const institution = typeof req.query.institution === 'string' ? req.query.institution : null;
   const q = typeof req.query.q === 'string' ? req.query.q : null;
   const sort = req.query.sort === 'importance' ? 'tier DESC, published_at DESC' : 'published_at DESC';
-  const clauses = ['1=1'];
+  const clauses = ['image_verified = 1'];
   const params = [];
 
   if (category && category !== 'all') { clauses.push('category = ?'); params.push(category); }
@@ -887,8 +904,8 @@ app.get('/api/v1/news', handleNews);
 function handleCompany(req, res) {
   const ticker = String(req.params.ticker || '').toUpperCase();
   if (!TICKERS[ticker]) return res.status(404).json({ error: 'Unknown ticker', ticker });
-  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE tickers LIKE ?`).get(`%"${ticker}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
+  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND tickers LIKE ?`).get(`%"${ticker}"%`).c;
+  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
   res.json({ ticker, name: TICKERS[ticker], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/companies/:ticker', handleCompany);
@@ -897,8 +914,8 @@ app.get('/api/v1/companies/:ticker', handleCompany);
 function handleInstitution(req, res) {
   const code = String(req.params.code || '').toUpperCase();
   if (!INSTITUTIONS[code]) return res.status(404).json({ error: 'Unknown institution', code });
-  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE institutions LIKE ?`).get(`%"${code}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
+  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND institutions LIKE ?`).get(`%"${code}"%`).c;
+  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
   res.json({ code, name: INSTITUTIONS[code], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/institutions/:code', handleInstitution);
@@ -1421,7 +1438,7 @@ app.get('/api/download', async (req, res) => {
 function handleArticle(req, res) {
   const id = req.params.id;
   if (!id) return res.status(400).json({ error: 'Missing article id' });
-  const row = db.prepare('SELECT * FROM articles WHERE id = ?').get(id);
+  const row = db.prepare('SELECT * FROM articles WHERE id = ? AND image_verified = 1').get(id);
   if (!row) return res.status(404).json({ error: 'Article not found', id });
   res.json({ article: rowToApi(row) });
 }
