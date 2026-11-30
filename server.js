@@ -120,6 +120,27 @@ addColumnIfMissing('articles', 'fallback_source_name', 'TEXT');
 addColumnIfMissing('articles', 'image_verified', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('articles', 'image_attempts', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('articles', 'image_error', 'TEXT');
+addColumnIfMissing('articles', 'image_next_retry_at', 'TEXT');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS article_images (
+    article_id TEXT PRIMARY KEY NOT NULL,
+    source_url TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (article_id) REFERENCES articles(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_article_images_sha256 ON article_images(sha256);
+`);
+db.prepare(`
+  UPDATE articles
+     SET image_verified = 0
+   WHERE image_verified = 1
+     AND NOT EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)
+`).run();
 initVectorTable();
 
 // Publishers routinely ship malformed CSS; jsdom logs a "Could not parse CSS
@@ -545,23 +566,58 @@ async function rewriteContent(article, rights, sourceName) {
 // Extraction concurrency: 1 for low memory (Render free tier), 2 for standard
 const EXTRACT_CONCURRENCY = createLimiter(Number(process.env.EXTRACT_CONCURRENCY) || 1);
 
+function nextImageRetryAt(attempt) {
+  const delays = [2, 10, 30, 120, 360, 1440];
+  const minutes = delays[Math.min(Math.max(attempt - 1, 0), delays.length - 1)];
+  return new Date(Date.now() + minutes * 60 * 1000).toISOString();
+}
+
 async function extractAndStore(row) {
   const sourceSlug = row.source_slug;
   const source = SOURCES.find((s) => s.slug === sourceSlug) || { rights: row.rights, name: row.source_name };
   const tickers = (row.tickers && row.tickers !== '[]')
     ? JSON.parse(row.tickers)
-    : extractTickers(`${row.title} ${row.summary || ''}`);
+    : extractTickers(row.title + ' ' + (row.summary || ''));
   const institutions = (row.institutions && row.institutions !== '[]')
     ? JSON.parse(row.institutions)
-    : extractInstitutions(`${row.title} ${row.summary || ''}`);
+    : extractInstitutions(row.title + ' ' + (row.summary || ''));
 
-  const extracted = await extractFullArticle(row.original_url, {
-    title: row.title,
-    summary: row.summary,
-    category: row.category,
-    tickers,
-    institutions,
-  });
+  let extracted;
+  let extractionError = null;
+  try {
+    extracted = await extractFullArticle(row.original_url, {
+      title: row.title,
+      summary: row.summary,
+      category: row.category,
+      tickers,
+      institutions,
+    });
+  } catch (error) {
+    extractionError = String(error?.message || error).slice(0, 300);
+    extracted = {
+      contentHtml: row.content_html || null,
+      imageUrl: null,
+      status: row.full_text_status && row.full_text_status !== 'pending' ? row.full_text_status : 'failed',
+      textContent: row.summary || null,
+      wordCount: row.word_count || 0,
+      readingTimeMinutes: row.reading_time_minutes || 1,
+      byline: row.byline || null,
+      metaDescription: null,
+      sources: null,
+      resolvedUrl: row.resolved_url || row.original_url,
+      actualSourceName: row.actual_source_name || row.source_name,
+    };
+  }
+  if (!extracted || typeof extracted !== 'object') {
+    extracted = {
+      contentHtml: row.content_html || null,
+      imageUrl: null,
+      status: 'failed',
+      textContent: row.summary || null,
+      wordCount: row.word_count || 0,
+      readingTimeMinutes: row.reading_time_minutes || 1,
+    };
+  }
 
   let rewrite = { html: null, method: null };
   if (extracted.textContent && source.rights === 'summary_permitted') {
@@ -572,71 +628,84 @@ async function extractAndStore(row) {
         extracted.actualSourceName || source.name
       );
     } catch {
-      // keep null
+      // Keep the publisher excerpt rather than failing image processing.
     }
   }
 
-  const imageCandidates = [...new Set([extracted.imageUrl, row.image_url].filter(Boolean))];
-  let finalImg = null;
-  for (const candidate of imageCandidates) {
-    finalImg = await verifyImageUrl(candidate);
-    if (finalImg) break;
+  // Images are persisted locally and served from this application. The
+  // publisher URL is retained only as provenance and for future retries.
+  let imageAsset = db.prepare('SELECT source_url, mime_type, sha256, size_bytes, data FROM article_images WHERE article_id = ?').get(row.id);
+  let imageError = null;
+  if (!imageAsset) {
+    const imageCandidates = [...new Set([extracted.imageUrl, row.image_url].filter(Boolean))];
+    for (const candidate of imageCandidates) {
+      try {
+        imageAsset = await downloadVerifiedImage(candidate, { maxBytes: 3 * 1024 * 1024 });
+        if (imageAsset) break;
+      } catch (error) {
+        imageError = String(error?.message || error).slice(0, 300);
+      }
+    }
   }
-  const imageVerified = finalImg ? 1 : 0;
+
   const imageAttempts = Number(row.image_attempts || 0) + 1;
+  const imageVerified = imageAsset ? 1 : 0;
+  const imageRetryAt = imageVerified ? null : nextImageRetryAt(imageAttempts);
   const finalSummary = (extracted.metaDescription && (!row.summary || row.summary.length < 50))
     ? extracted.metaDescription
     : row.summary;
-
-  // Guarantee content_html is never null: fall back to the verified summary/excerpt
-  const finalHtml = extracted.contentHtml || (finalSummary ? `<p class="lead">${sanitizeHtml(finalSummary)}</p>` : null);
-
+  const finalHtml = extracted.contentHtml || row.content_html ||
+    (finalSummary ? '<p class="lead">' + sanitizeHtml(finalSummary) + '</p>' : null);
   const compiledSources = extracted.sources ? JSON.stringify(extracted.sources) : null;
+  const fallbackImageUrl = extracted.imageUrl || row.image_url || null;
 
-  db.prepare(`
-    UPDATE articles
-       SET content_html = ?,
-           rewritten_html = ?,
-           rewrite_method = ?,
-           byline = ?,
-           word_count = ?,
-           reading_time_minutes = ?,
-           full_text_status = ?,
-           image_url = ?,
-           image_verified = ?,
-           image_attempts = ?,
-           image_error = ?,
-           resolved_url = ?,
-           actual_source_name = ?,
-           summary = COALESCE(?, summary),
-           tickers = ?,
-           institutions = ?,
-           compiled_sources = ?,
-           fallback_url = ?,
-           fallback_source_name = ?
-     WHERE id = ?
-  `).run(
-    finalHtml,
-    rewrite.html,
-    rewrite.method,
-    extracted.byline,
-    extracted.wordCount,
-    extracted.readingTimeMinutes,
-    extracted.status,
-    finalImg,
-    imageVerified,
-    imageAttempts,
-    imageVerified ? null : 'No verified publisher/article image found',
-    extracted.resolvedUrl || row.original_url,
-    extracted.actualSourceName || row.source_name,
-    finalSummary,
-    JSON.stringify(tickers),
-    JSON.stringify(institutions),
-    compiledSources,
-    extracted.fallbackUrl || null,
-    extracted.fallbackSourceName || null,
-    row.id
+  const update = db.prepare(
+    'UPDATE articles SET content_html = ?, rewritten_html = ?, rewrite_method = ?, byline = ?, ' +
+    'word_count = ?, reading_time_minutes = ?, full_text_status = ?, image_url = ?, image_verified = ?, ' +
+    'image_attempts = ?, image_error = ?, image_next_retry_at = ?, resolved_url = ?, actual_source_name = ?, ' +
+    'summary = COALESCE(?, summary), tickers = ?, institutions = ?, compiled_sources = ?, ' +
+    'fallback_url = ?, fallback_source_name = ? WHERE id = ?'
   );
+
+  const persist = db.transaction(() => {
+    if (imageAsset && imageAsset.buffer) {
+      db.prepare(
+        'INSERT OR REPLACE INTO article_images (article_id, source_url, mime_type, sha256, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).run(
+        row.id,
+        imageAsset.url,
+        imageAsset.contentType,
+        imageAsset.sha256,
+        imageAsset.sizeBytes,
+        imageAsset.buffer,
+        new Date().toISOString()
+      );
+    }
+    update.run(
+      finalHtml,
+      rewrite.html,
+      rewrite.method,
+      extracted.byline || row.byline || null,
+      extracted.wordCount || row.word_count || 0,
+      extracted.readingTimeMinutes || row.reading_time_minutes || 1,
+      extracted.status || 'failed',
+      imageAsset ? (imageAsset.url || imageAsset.source_url) : fallbackImageUrl,
+      imageVerified,
+      imageAttempts,
+      imageVerified ? null : (imageError || extractionError || 'No authentic raster image could be downloaded and verified'),
+      imageRetryAt,
+      extracted.resolvedUrl || row.original_url,
+      extracted.actualSourceName || row.source_name,
+      finalSummary,
+      JSON.stringify(tickers),
+      JSON.stringify(institutions),
+      compiledSources || row.compiled_sources || null,
+      extracted.fallbackUrl || row.fallback_url || null,
+      extracted.fallbackSourceName || row.fallback_source_name || null,
+      row.id
+    );
+  });
+  persist();
   invalidateCleoIndex();
 }
 
@@ -649,10 +718,11 @@ async function processExtractionQueue(batchSize = QUEUE_BATCH_SIZE) {
   try {
     const rows = db.prepare(`
       SELECT * FROM articles
-       WHERE full_text_status = 'pending' OR (image_verified = 0 AND image_attempts < 5)
-       ORDER BY published_at DESC
+       WHERE image_verified = 0
+         AND (image_next_retry_at IS NULL OR image_next_retry_at <= ?)
+       ORDER BY COALESCE(image_next_retry_at, '') ASC, published_at DESC
        LIMIT ?
-    `).all(batchSize);
+    `).all(new Date().toISOString(), batchSize);
 
     if (rows.length === 0) return;
     console.log(`[queue] Processing ${rows.length} articles for full extraction & image resolution...`);
@@ -688,7 +758,7 @@ function rowToApi(row) {
   const institutions = (row.institutions && row.institutions !== '[]')
     ? JSON.parse(row.institutions)
     : extractInstitutions(`${row.title} ${row.summary || ''}`);
-  const imageUrl = row.image_url || null;
+  const imageUrl = row.image_verified === 1 ? '/api/images/' + encodeURIComponent(row.id) : null;
   const realUrl = row.resolved_url || row.original_url;
   const compiledSources = row.compiled_sources ? JSON.parse(row.compiled_sources) : null;
   const isFallback = row.full_text_status === 'fallback';
@@ -883,7 +953,7 @@ function handleNews(req, res) {
   const institution = typeof req.query.institution === 'string' ? req.query.institution : null;
   const q = typeof req.query.q === 'string' ? req.query.q : null;
   const sort = req.query.sort === 'importance' ? 'tier DESC, published_at DESC' : 'published_at DESC';
-  const clauses = ['image_verified = 1'];
+  const clauses = ["image_verified = 1", 'EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)'];
   const params = [];
 
   if (category && category !== 'all') { clauses.push('category = ?'); params.push(category); }
@@ -904,8 +974,8 @@ app.get('/api/v1/news', handleNews);
 function handleCompany(req, res) {
   const ticker = String(req.params.ticker || '').toUpperCase();
   if (!TICKERS[ticker]) return res.status(404).json({ error: 'Unknown ticker', ticker });
-  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND tickers LIKE ?`).get(`%"${ticker}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
+  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND tickers LIKE ?`).get(`%"${ticker}"%`).c;
+  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
   res.json({ ticker, name: TICKERS[ticker], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/companies/:ticker', handleCompany);
@@ -914,8 +984,8 @@ app.get('/api/v1/companies/:ticker', handleCompany);
 function handleInstitution(req, res) {
   const code = String(req.params.code || '').toUpperCase();
   if (!INSTITUTIONS[code]) return res.status(404).json({ error: 'Unknown institution', code });
-  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND institutions LIKE ?`).get(`%"${code}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
+  const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND institutions LIKE ?`).get(`%"${code}"%`).c;
+  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
   res.json({ code, name: INSTITUTIONS[code], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/institutions/:code', handleInstitution);
@@ -1433,12 +1503,33 @@ app.get('/api/download', async (req, res) => {
 
 
 // ---------------------------------------------------------------------------
+// DURABLE ARTICLE MEDIA — locally served, verified publisher images
+// ---------------------------------------------------------------------------
+app.get('/api/images/:id', (req, res) => {
+  const asset = db.prepare('SELECT mime_type, sha256, size_bytes, data FROM article_images WHERE article_id = ?')
+    .get(req.params.id);
+  if (!asset || !asset.data) return res.status(404).json({ error: 'Article image not found' });
+
+  const etag = '"' + asset.sha256 + '"';
+  res.set({
+    'Content-Type': asset.mime_type,
+    'Content-Length': String(asset.size_bytes),
+    'Content-Disposition': 'inline',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'ETag': etag,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (req.headers['if-none-match'] === etag) return res.status(304).end();
+  return res.status(200).send(asset.data);
+});
+
+// ---------------------------------------------------------------------------
 // SINGLE ARTICLE ENDPOINT — dedicated article page data source
 // ---------------------------------------------------------------------------
 function handleArticle(req, res) {
   const id = req.params.id;
   if (!id) return res.status(400).json({ error: 'Missing article id' });
-  const row = db.prepare('SELECT * FROM articles WHERE id = ? AND image_verified = 1').get(id);
+  const row = db.prepare('SELECT * FROM articles WHERE id = ? AND image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)').get(id);
   if (!row) return res.status(404).json({ error: 'Article not found', id });
   res.json({ article: rowToApi(row) });
 }
@@ -1451,7 +1542,11 @@ function handleHealth(req, res) {
   const enabled = db.prepare('SELECT COUNT(*) AS c FROM sources WHERE enabled = 1').get().c;
   const withFullText = db.prepare("SELECT COUNT(*) AS c FROM articles WHERE full_text_status = 'extracted'").get().c;
   const withRewrite = db.prepare("SELECT COUNT(*) AS c FROM articles WHERE rewritten_html IS NOT NULL").get().c;
-  res.json({ ok: true, articleCount: total, latestArticleAt: latest, enabledSources: enabled, fullTextArticles: withFullText, rewrittenArticles: withRewrite });
+  const publishedArticles = db.prepare("SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)").get().c;
+  const cachedArticleImages = db.prepare("SELECT COUNT(*) AS c FROM article_images").get().c;
+  const imageBytes = db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS c FROM article_images").get().c;
+  const pendingImages = db.prepare("SELECT COUNT(*) AS c FROM articles WHERE image_verified = 0").get().c;
+  res.json({ ok: true, articleCount: total, publishedArticles, quarantinedArticles: total - publishedArticles, cachedArticleImages, imageBytes, pendingImages, latestArticleAt: latest, enabledSources: enabled, fullTextArticles: withFullText, rewrittenArticles: withRewrite });
 }
 app.get('/api/health', handleHealth);
 app.get('/api/v1/health', handleHealth);
