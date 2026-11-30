@@ -3,7 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "start": "node --max-old-space-size=512 server.js"
+    "start": "node --max-old-space-size=512 server.js",
+    "check": "node --check server.js && node --check lib/extract.js && node --check backfill-images.js && node --check public/core.js && node --check public/feed.js && node --check public/article.js && node --check test/image-verification.test.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
