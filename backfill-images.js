@@ -8,10 +8,14 @@ const dbPath = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(__dirname, 'fincapita.sqlite');
 const db = new Database(dbPath);
+const columns = db.prepare('PRAGMA table_info(articles)').all();
+if (!columns.some((column) => column.name === 'image_verified')) db.exec('ALTER TABLE articles ADD COLUMN image_verified INTEGER NOT NULL DEFAULT 0');
+if (!columns.some((column) => column.name === 'image_attempts')) db.exec('ALTER TABLE articles ADD COLUMN image_attempts INTEGER NOT NULL DEFAULT 0');
+if (!columns.some((column) => column.name === 'image_error')) db.exec('ALTER TABLE articles ADD COLUMN image_error TEXT');
 const rows = db.prepare(`
   SELECT id, original_url, title, summary, image_url, image_attempts
     FROM articles
-   WHERE image_verified = 0 AND image_attempts < 5
+   WHERE image_verified = 0
    ORDER BY published_at DESC
 `).all();
 
