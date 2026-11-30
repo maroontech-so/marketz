@@ -34,7 +34,7 @@ const {
   extractImageFromHtml,
   resolveUrl,
   isUsableImage,
-  verifyImageUrl,
+  downloadVerifiedImage,
   SANITIZE_OPTIONS,
   BROWSER_HEADERS,
 } = require('./lib/extract');
