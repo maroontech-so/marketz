@@ -71,12 +71,15 @@
   }
 
   function imageFrame(item, hero = false) {
+    const src = safeUrl(item.imageUrl);
+    if (!src || !FC.canDisplayArticleImage(item)) return '';
     const ratio = hero ? 'aspect-video' : 'aspect-[4/3]';
     const radius = hero ? 'rounded-2xl' : 'rounded-xl';
-    const fallback = `<div class="absolute inset-0 flex items-end bg-gradient-to-br from-[#0B0B0C] via-[#14161B] to-[#1F242D] p-4"><div><div class="font-mono text-[10px] uppercase tracking-wider text-[#FF4D1C]">${esc(item.categoryLabel)}</div><div class="mt-1 text-sm font-semibold text-white">${esc(item.sourceName)}</div><div class="mt-1 text-[11px] text-zinc-400">Image unavailable</div></div></div>`;
-    const classes = `${ratio} relative overflow-hidden ${radius} border border-[#E5E7EB] dark:border-zinc-800 bg-[#F5F5F7] dark:bg-zinc-900`;
-    if (!item.imageUrl || !FC.canDisplayArticleImage(item)) return `<div class="${classes}">${fallback}</div>`;
-    return `<div data-image-frame class="${classes}">${fallback}<img data-image-fallback src="${esc(item.imageUrl)}" alt="${hero ? esc(item.title) : ''}" loading="${hero ? 'eager' : 'lazy'}" decoding="async" class="absolute inset-0 h-full w-full object-cover"></div>`;
+    const classes = ratio + ' relative overflow-hidden ' + radius + ' border border-[#E5E7EB] dark:border-zinc-800 bg-[#F5F5F7] dark:bg-zinc-900';
+    return '<div data-image-frame class="' + classes + '">' +
+      '<img data-image-fallback src="' + esc(src) + '" alt="' + (hero ? esc(item.title) : '') +
+      '" loading="' + (hero ? 'eager' : 'lazy') +
+      '" decoding="async" class="absolute inset-0 h-full w-full object-cover"></div>';
   }
 
   const noteTones = {
@@ -186,7 +189,7 @@
 
   function setupOpenGraph(item) {
     const url = safeUrl(location.href);
-    const image = item.imageUrl || '/logo.png';
+    const image = item.imageUrl || '';
     const title = `${item.title} — FinCapita`;
     const description = item.excerpt || `Kenya capital markets coverage from ${item.sourceName}.`;
     const tags = [
@@ -337,7 +340,15 @@
   }
 
   root.addEventListener('error', event => {
-    if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-image-fallback')) event.target.remove();
+    if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-image-fallback')) {
+      const figure = event.target.closest('figure');
+      if (figure) figure.remove();
+      else {
+        const related = event.target.closest('a.group');
+        if (related) related.remove();
+        else event.target.closest('[data-image-frame]')?.remove();
+      }
+    }
   }, true);
   window.addEventListener('fincapita:saved', () => { if (article) render(); });
   FC.renderPage = render;

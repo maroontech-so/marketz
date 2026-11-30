@@ -168,7 +168,7 @@
   function articleImage(article) {
     const src = secureImageUrl(article.imageUrl);
     if (!src || !canDisplayArticleImage(article)) return '';
-    return `<div class="relative h-full w-full overflow-hidden">${noImageHeader(article, true)}<img data-article-image src="${escHtml(src)}" alt="${escHtml(article.title)}" loading="lazy" decoding="async" class="absolute inset-0 h-full w-full object-cover group-hover:scale-105 transition-transform duration-500"></div>`;
+    return `<div data-image-frame class="relative h-full w-full overflow-hidden"><img data-article-image src="${escHtml(src)}" alt="${escHtml(article.title)}" loading="lazy" decoding="async" class="absolute inset-0 h-full w-full object-cover group-hover:scale-105 transition-transform duration-500"></div>`;
   }
   function noImageHeader(article, embedded = false) {
     return `<div class="${embedded ? 'absolute inset-0' : 'aspect-video'} bg-gradient-to-br from-[#0B0B0C] via-[#14161B] to-[#1F242D] relative overflow-hidden flex items-end">
@@ -184,7 +184,7 @@
     const saved = isSaved(article.id);
     return `<article class="group rounded-2xl border border-[#E5E7EB] dark:border-zinc-800 bg-white dark:bg-[#12141A] overflow-hidden flex flex-col justify-between hover:shadow-lg hover:-translate-y-0.5 transition-all">
       <a href="${articleUrl(article.id)}" class="block">
-        <div class="aspect-video w-full overflow-hidden bg-[#F5F5F7] dark:bg-zinc-900">${articleImage(article) || noImageHeader(article)}</div>
+        <div class="aspect-video w-full overflow-hidden bg-[#F5F5F7] dark:bg-zinc-900">${articleImage(article)}</div>
         <div class="p-5">
           <div class="flex items-center gap-2 text-xs mb-2 flex-wrap"><span class="font-semibold text-[#FF4D1C]">${escHtml(article.categoryLabel)}</span><span class="text-zinc-400">·</span><span class="text-zinc-500 dark:text-zinc-400">${escHtml(article.relativeTime)}</span><span class="text-zinc-400">·</span>${sourceByline(article)}</div>
           <h3 class="font-display font-bold text-lg leading-snug text-[#111315] dark:text-white group-hover:text-[#FF4D1C] transition-colors line-clamp-2">${escHtml(article.title)}</h3>
@@ -461,7 +461,11 @@ function injectShell() {
   }
 
   document.addEventListener('error', (event) => {
-    if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-article-image')) event.target.hidden = true;
+    if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-article-image')) {
+      const card = event.target.closest('article');
+      if (card) card.remove();
+      else event.target.closest('[data-image-frame]')?.remove();
+    }
   }, true);
   document.addEventListener('click', (event) => {
     const button = event.target.closest('[data-save-article]');
