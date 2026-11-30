@@ -733,6 +733,13 @@ async function processExtractionQueue(batchSize = QUEUE_BATCH_SIZE) {
           try {
             await extractAndStore(row);
           } catch (e) {
+            const attempts = Number(row.image_attempts || 0) + 1;
+            try {
+              db.prepare('UPDATE articles SET image_attempts = ?, image_error = ?, image_next_retry_at = ? WHERE id = ?')
+                .run(attempts, String(e.message || e).slice(0, 300), nextImageRetryAt(attempts), row.id);
+            } catch (persistError) {
+              console.error('[queue] could not schedule image retry:', persistError.message);
+            }
             console.warn(`[queue] ${row.source_slug} (${row.id}): ${e.message}`);
           }
         })
@@ -758,7 +765,7 @@ function rowToApi(row) {
   const institutions = (row.institutions && row.institutions !== '[]')
     ? JSON.parse(row.institutions)
     : extractInstitutions(`${row.title} ${row.summary || ''}`);
-  const imageUrl = row.image_verified === 1 ? '/api/images/' + encodeURIComponent(row.id) : null;
+  const imageUrl = row.image_verified === 1 && row.image_sha256 ? '/api/images/' + encodeURIComponent(row.id) + '/' + row.image_sha256 : null;
   const realUrl = row.resolved_url || row.original_url;
   const compiledSources = row.compiled_sources ? JSON.parse(row.compiled_sources) : null;
   const isFallback = row.full_text_status === 'fallback';
@@ -965,7 +972,7 @@ function handleNews(req, res) {
   }
 
   const total = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE ${clauses.join(' AND ')}`).get(...params).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE ${clauses.join(' AND ')} ORDER BY ${sort} LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  const rows = db.prepare(`SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 FROM articles WHERE ${clauses.join(' AND ')} ORDER BY ${sort} LIMIT ? OFFSET ?`).all(...params, limit, offset);
   res.json({ total, returned: rows.length, limit, offset, generatedAt: new Date().toISOString(), articles: rows.map(rowToApi) });
 }
 app.get('/api/news', handleNews);
@@ -975,7 +982,7 @@ function handleCompany(req, res) {
   const ticker = String(req.params.ticker || '').toUpperCase();
   if (!TICKERS[ticker]) return res.status(404).json({ error: 'Unknown ticker', ticker });
   const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND tickers LIKE ?`).get(`%"${ticker}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
+  const rows = db.prepare(`SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND tickers LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${ticker}"%`);
   res.json({ ticker, name: TICKERS[ticker], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/companies/:ticker', handleCompany);
@@ -985,7 +992,7 @@ function handleInstitution(req, res) {
   const code = String(req.params.code || '').toUpperCase();
   if (!INSTITUTIONS[code]) return res.status(404).json({ error: 'Unknown institution', code });
   const articleCount = db.prepare(`SELECT COUNT(*) AS c FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND institutions LIKE ?`).get(`%"${code}"%`).c;
-  const rows = db.prepare(`SELECT * FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
+  const rows = db.prepare(`SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 FROM articles WHERE image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) AND institutions LIKE ? ORDER BY published_at DESC LIMIT 100`).all(`%"${code}"%`);
   res.json({ code, name: INSTITUTIONS[code], articleCount, returned: rows.length, articles: rows.map(rowToApi) });
 }
 app.get('/api/institutions/:code', handleInstitution);
@@ -1505,10 +1512,10 @@ app.get('/api/download', async (req, res) => {
 // ---------------------------------------------------------------------------
 // DURABLE ARTICLE MEDIA — locally served, verified publisher images
 // ---------------------------------------------------------------------------
-app.get('/api/images/:id', (req, res) => {
+app.get('/api/images/:id/:hash', (req, res) => {
   const asset = db.prepare('SELECT mime_type, sha256, size_bytes, data FROM article_images WHERE article_id = ?')
     .get(req.params.id);
-  if (!asset || !asset.data) return res.status(404).json({ error: 'Article image not found' });
+  if (!asset || !asset.data || asset.sha256 !== req.params.hash) return res.status(404).json({ error: 'Article image not found' });
 
   const etag = '"' + asset.sha256 + '"';
   res.set({
@@ -1529,7 +1536,7 @@ app.get('/api/images/:id', (req, res) => {
 function handleArticle(req, res) {
   const id = req.params.id;
   if (!id) return res.status(400).json({ error: 'Missing article id' });
-  const row = db.prepare('SELECT * FROM articles WHERE id = ? AND image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)').get(id);
+  const row = db.prepare('SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 FROM articles WHERE id = ? AND image_verified = 1 AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id)').get(id);
   if (!row) return res.status(404).json({ error: 'Article not found', id });
   res.json({ article: rowToApi(row) });
 }
