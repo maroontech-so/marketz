@@ -342,8 +342,12 @@
   root.addEventListener('error', event => {
     if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-image-fallback')) {
       const figure = event.target.closest('figure');
-      if (figure) figure.remove();
-      else {
+      if (figure) {
+        root.innerHTML = notice(
+          'Article temporarily unavailable',
+          'Its locally stored image could not be loaded. Return to the feed and try again.'
+        );
+      } else {
         const related = event.target.closest('a.group');
         if (related) related.remove();
         else event.target.closest('[data-image-frame]')?.remove();
