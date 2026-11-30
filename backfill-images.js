@@ -8,7 +8,6 @@ const dbPath = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : path.join(__dirname, 'fincapita.sqlite');
 const db = new Database(dbPath);
-db.pragma('foreign_keys = ON');
 
 function addColumnIfMissing(table, column, definition) {
   const columns = db.prepare('PRAGMA table_info(' + table + ')').all();
