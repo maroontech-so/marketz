@@ -418,13 +418,21 @@
     try {
       // The endpoint is a SQLite snapshot read. Provider work runs server-side
       // in the background and never holds this page open.
-      const payload = await fetchJSON('/api/markets', { cache: 'no-store' });
+      const controller = new AbortController();
+      const requestTimeout = window.setTimeout(() => controller.abort(), 3500);
+      let payload;
+      try {
+        payload = await fetchJSON('/api/markets', { cache: 'no-store', signal: controller.signal });
+      } finally {
+        window.clearTimeout(requestTimeout);
+      }
       const firstUsablePayload = !view.payload?.available && Boolean(payload?.available);
+      const firstNsePayload = !view.payload?.nse?.available && Boolean(payload?.nse?.available);
       view.payload = payload;
       if (Array.isArray(payload?.marketNews)) {
         view.articles = payload.marketNews.map(FC.normalizeArticle);
       }
-      if (firstUsablePayload) {
+      if (firstUsablePayload || firstNsePayload) {
         const availableHistory = Object.keys(payload?.nse?.history || {}).filter((code) =>
           Array.isArray(payload.nse.history[code]) && payload.nse.history[code].length
         );
