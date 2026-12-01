@@ -1,11 +1,28 @@
 (() => {
   const { root, fetchJSON, loadNews, renderSkeleton, renderError, escHtml, formatDate, formatEAT, formatCompact, formatNumber, percent, tone, articleUrl, issuerUrl, updateFooter, ISSUERS } = FC;
   const REFRESH_MS = 60000;
+  const initialSnapshot = window.__MARKETS_BOOTSTRAP__ || null;
   const view = {
-    payload: null, loading: true, error: null, refreshedAt: null, stockQuery: '', stockSort: 'turnover',
-    stockSector: 'all', moverTab: 'gainers', macroRange: '3Y', historyIndex: 'NASI', fxQuery: '',
-    fxFrom: 'USD', fxTo: 'KES', articles: [], refreshing: false,
+    payload: initialSnapshot && initialSnapshot.nse ? initialSnapshot : null,
+    loading: !(initialSnapshot && initialSnapshot.nse),
+    error: null,
+    refreshedAt: null,
+    stockQuery: '',
+    stockSort: 'turnover',
+    stockSector: 'all',
+    moverTab: 'gainers',
+    macroRange: '3Y',
+    historyIndex: 'NASI',
+    fxQuery: '',
+    fxFrom: 'USD',
+    fxTo: 'KES',
+    articles: Array.isArray(initialSnapshot?.marketNews)
+      ? initialSnapshot.marketNews.map(FC.normalizeArticle)
+      : [],
+    refreshing: false,
   };
+  let warmupTimer = null;
+  let warmupAttempts = 0;
   const charts = [];
   const num = (value) => value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
   
@@ -327,13 +344,13 @@
     if (view.loading && !view.payload) { root.innerHTML = renderSkeleton(); return; }
     if (view.error && !view.payload) { root.innerHTML = renderError(view.error); return; }
     root.innerHTML = `<div class="space-y-10 sm:space-y-12">${renderPageHeader()}${renderOverview()}${renderEquities()}${renderFixedIncome()}${renderForex()}${renderMacro()}${renderNews()}${renderSources()}</div>`;
-    initCharts();
+    scheduleCharts();
     updateClock();
     convertFX();
   }
   function chartDefaults() {
     const dark = document.documentElement.classList.contains('dark');
-    return { responsive:true, maintainAspectRatio:false, interaction:{mode:'index',intersect:false}, plugins:{legend:{labels:{color:dark?'#a1a1aa':'#52525b',boxWidth:10,usePointStyle:true}},tooltip:{backgroundColor:'#0B0B0C',padding:12,cornerRadius:8}}, scales:{x:{grid:{display:false},ticks:{color:'#71717a',maxTicksLimit:8}},y:{grid:{color:dark?'rgba(255,255,255,.06)':'rgba(0,0,0,.06)'},ticks:{color:'#71717a'}}} };
+    return { responsive:true, maintainAspectRatio:false, animation:false, interaction:{mode:'index',intersect:false}, plugins:{legend:{labels:{color:dark?'#a1a1aa':'#52525b',boxWidth:10,usePointStyle:true}},tooltip:{backgroundColor:'#0B0B0C',padding:12,cornerRadius:8}}, scales:{x:{grid:{display:false},ticks:{color:'#71717a',maxTicksLimit:8}},y:{grid:{color:dark?'rgba(255,255,255,.06)':'rgba(0,0,0,.06)'},ticks:{color:'#71717a'}}} };
   }
   function makeLineChart(id, labels, datasets, yTitle = '') {
     const canvas = document.getElementById(id);
@@ -348,6 +365,15 @@
     const cutoff = view.macroRange === '1Y' ? new Date(now.getFullYear()-1,now.getMonth(),now.getDate()) : view.macroRange === '3Y' ? new Date(now.getFullYear()-3,now.getMonth(),now.getDate()) : null;
     return history.filter((point) => !cutoff || new Date(point.date) >= cutoff);
   }
+  let chartsScheduled = false;
+  function scheduleCharts() {
+    if (!window.Chart || chartsScheduled) return;
+    chartsScheduled = true;
+    window.setTimeout(() => {
+      chartsScheduled = false;
+      if (view.payload && window.Chart) initCharts();
+    }, 0);
+  }
   function initCharts() {
     const points = historyPoints(view.historyIndex);
     if (points.length) makeLineChart('index-history-chart',points.map((point) => point.date ? formatDate(point.date,{day:'2-digit',month:'short'}) : ''),[{label:view.historyIndex,data:points.map((point) => point.value),borderColor:'#FF4D1C',backgroundColor:'rgba(255,77,28,.10)',borderWidth:2,fill:true,tension:.25,pointRadius:0,pointHoverRadius:4}],'Index level');
@@ -358,57 +384,98 @@
     const cbr = macroHistory(cbrData());
     if (cbr.length) makeLineChart('cbr-chart',cbr.map((point) => formatDate(point.date,{month:'short',year:'2-digit'})),[{label:'Central bank rate',data:cbr.map((point) => point.rate),borderColor:'#10b981',backgroundColor:'rgba(16,185,129,.08)',borderWidth:2,fill:true,stepped:true,pointRadius:0}],'Percent');
   }
-  async function loadMarketNews() {
-    try {
-      const [equity, fixed] = await Promise.all([loadNews({category:'equity_markets',limit:6}),loadNews({category:'fixed_income',limit:4})]);
-      const unique = new Map();
-      [...equity.articles,...fixed.articles].forEach((article) => unique.set(article.id,article));
-      view.articles = [...unique.values()].sort((a,b) => new Date(b.publishedAt)-new Date(a.publishedAt)).slice(0,6);
-    } catch { view.articles = []; }
+  function loadMarketNews() {
     const target = document.getElementById('market-news');
-    if (target) target.innerHTML = view.articles.length ? `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">${view.articles.map(FC.renderGridCard).join('')}</div>` : '<div class="market-card p-8 text-center text-sm text-zinc-500">Market coverage is temporarily unavailable.</div>';
+    if (!target) return;
+    target.innerHTML = view.articles.length
+      ? `<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">${view.articles.map(FC.renderGridCard).join('')}</div>`
+      : '<div class="market-card p-8 text-center text-sm text-zinc-500">No verified market articles are available yet.</div>';
+  }
+  function marketPayloadSignature(payload) {
+    if (!payload) return '';
+    const sections = [
+      payload.nse?.fetchedAt,
+      payload.nse?.updatedAt,
+      payload.forex?.fetchedAt,
+      payload.fixedIncome?.treasuryBillsMeta?.fetchedAt,
+      payload.fixedIncome?.centralBankRate?.fetchedAt,
+      payload.fixedIncome?.inflation?.fetchedAt,
+      payload.nse?.stocks?.length,
+      payload.nse?.indices?.length,
+      payload.nse?.history ? Object.keys(payload.nse.history).join(',') : '',
+      payload.marketNews?.[0]?.id,
+      payload.marketNews?.length,
+    ];
+    return sections.join('|');
+  }
+  function scheduleWarmupPoll() {
+    if (!(view.payload?.cache?.warming || view.payload?.cache?.refreshing) || warmupTimer || warmupAttempts >= 60) return;
+    warmupTimer = window.setTimeout(() => {
+      warmupTimer = null;
+      warmupAttempts += 1;
+      refreshMarkets();
+    }, 1200);
   }
   async function refreshMarkets(manual = false) {
     if (view.refreshing) return;
     view.refreshing = true;
-    view.loading = !view.payload;
-    document.getElementById('refresh-icon')?.classList.add('spinning');
+    const button = document.getElementById('refresh-markets');
+    const icon = document.getElementById('refresh-icon');
+    if (manual) button?.setAttribute('disabled', 'disabled');
+    icon?.classList.add('spinning');
+    const previousSignature = marketPayloadSignature(view.payload);
     try {
-      const firstPayload = !view.payload;
+      // The endpoint is a SQLite snapshot read. Provider work runs server-side
+      // in the background and never holds this page open.
       const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), 25000);
+      const requestTimeout = window.setTimeout(() => controller.abort(), 3500);
+      let payload;
       try {
-        view.payload = await fetchJSON('/api/markets', { cache: 'no-store', signal: controller.signal });
+        payload = await fetchJSON('/api/markets', { cache: 'no-store', signal: controller.signal });
       } finally {
-        window.clearTimeout(timeout);
+        window.clearTimeout(requestTimeout);
       }
-      if (firstPayload) {
-        const availableHistory = Object.keys(view.payload?.nse?.history || {}).filter((code) =>
-          Array.isArray(view.payload.nse.history[code]) && view.payload.nse.history[code].length
+      const firstUsablePayload = !view.payload?.available && Boolean(payload?.available);
+      const firstNsePayload = !view.payload?.nse?.available && Boolean(payload?.nse?.available);
+      view.payload = payload;
+      if (Array.isArray(payload?.marketNews)) {
+        view.articles = payload.marketNews.map(FC.normalizeArticle);
+      }
+      if (firstUsablePayload || firstNsePayload) {
+        const availableHistory = Object.keys(payload?.nse?.history || {}).filter((code) =>
+          Array.isArray(payload.nse.history[code]) && payload.nse.history[code].length
         );
         if (availableHistory.length && !availableHistory.includes(view.historyIndex)) {
           view.historyIndex = availableHistory[0];
-        } else if (!availableHistory.length && view.payload?.nse?.indices?.[0]?.code) {
-          view.historyIndex = view.payload.nse.indices[0].code;
+        } else if (!availableHistory.length && payload?.nse?.indices?.[0]?.code) {
+          view.historyIndex = payload.nse.indices[0].code;
         }
       }
       view.error = null;
-      view.refreshedAt = lastSuccessfulFetch(view.payload);
-      render();
-      if (firstPayload) scrollToHash();
-      loadMarketNews();
-      if (manual) FC.showToast('Market data refreshed');
+      view.loading = false;
+      view.refreshedAt = lastSuccessfulFetch(payload);
+      const nextSignature = marketPayloadSignature(payload);
+      if (nextSignature !== previousSignature) render();
+      else loadMarketNews();
+      if (payload?.cache?.warming) scheduleWarmupPoll();
+      else {
+        warmupAttempts = 0;
+        if (warmupTimer) window.clearTimeout(warmupTimer);
+        warmupTimer = null;
+      }
+      if (manual) FC.showToast('Market snapshot refreshed');
     } catch (error) {
-      view.error = error?.name === 'AbortError'
-        ? 'The market data request timed out after 25 seconds. Please try again.'
-        : (error?.message || 'Market data could not be loaded.');
-      view.loading = false;
-      render();
-      if (manual) FC.showToast(`Refresh failed: ${view.error}`);
+      // Retain the last complete snapshot; a transient refresh must not blank it.
+      if (!view.payload) {
+        view.error = error?.message || 'Market data could not be loaded.';
+        view.loading = false;
+        render();
+      }
+      if (manual) FC.showToast('Could not refresh the market snapshot');
     } finally {
-      view.loading = false;
       view.refreshing = false;
-      document.getElementById('refresh-icon')?.classList.remove('spinning');
+      if (manual) button?.removeAttribute('disabled');
+      icon?.classList.remove('spinning');
     }
   }
   function updateClock() {
@@ -445,12 +512,17 @@
   };
   FC.refreshPage = () => refreshMarkets(true);
   window.addEventListener('fincapita:saved', loadMarketNews);
+  window.addEventListener('fincapita:charts-ready', scheduleCharts, { once: true });
   window.addEventListener('fincapita:theme', render);
   window.addEventListener('hashchange', () => { if (view.payload) scrollToHash(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshMarkets(); });
   setInterval(() => { if (!document.hidden) refreshMarkets(); }, REFRESH_MS);
   setInterval(updateClock,1000);
-  // Paint the loading state before the first network request starts.
+  // Paint the complete server snapshot immediately; refreshes never gate first paint.
+  view.refreshedAt = lastSuccessfulFetch(view.payload);
   render();
+  loadMarketNews();
+  if (window.Chart && charts.length === 0) scheduleCharts();
+  scheduleWarmupPoll();
   refreshMarkets();
 })();

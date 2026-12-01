@@ -50,7 +50,7 @@ const {
   initVectorTable,
 } = require('./lib/cleo-rag');
 
-const { getMarketData, getForexData } = require('./lib/market-data');
+const { getMarketDataSnapshot, refreshMarketDataInBackground, getForexData } = require('./lib/market-data');
 
 const { completeCleoChat, getCleoStatus } = require('./lib/cleo-client');
 const { buildVectorIndex: buildCleoVectorIndex } = require('./lib/cleo-rag');
@@ -924,6 +924,51 @@ app.use(express.json());
 // CALENDAR PAGE — handled by handleCalendarPage (async, Mansa + Apify backed)
 // ---------------------------------------------------------------------------
 
+function getMarketsNewsSnapshot() {
+  const rows = db.prepare(
+    'SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 ' +
+    'FROM articles WHERE articles.image_verified = 1 ' +
+    "AND articles.category IN ('equity_markets', 'fixed_income') " +
+    'AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) ' +
+    'ORDER BY articles.published_at DESC LIMIT 12'
+  ).all();
+  return rows.map(rowToApi);
+}
+
+function buildMarketsPayload() {
+  return {
+    ...getMarketDataSnapshot(),
+    marketNews: getMarketsNewsSnapshot(),
+  };
+}
+
+function sendMarketsPage(_req, res) {
+  try {
+    let html = fs.readFileSync(path.join(__dirname, 'public', 'markets.html'), 'utf8');
+    const bootstrap = JSON.stringify(buildMarketsPayload())
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    html = html.replace(
+      '<!-- MARKETS_BOOTSTRAP -->',
+      '<script>window.__MARKETS_BOOTSTRAP__=' + bootstrap + ';</script>'
+    );
+    res.set({
+      'Cache-Control': 'public, max-age=2, stale-while-revalidate=30',
+      'Vary': 'Accept-Encoding',
+    });
+    res.type('html').send(html);
+    refreshMarketDataInBackground();
+  } catch (error) {
+    console.error('[markets-page] Could not serve cached markets page:', error.message);
+    res.status(500).send('Markets dashboard is temporarily unavailable.');
+  }
+}
+
+app.get(['/markets', '/markets.html'], sendMarketsPage);
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 function createRateLimiter(windowMs, maxRequests) {
@@ -1558,20 +1603,25 @@ function handleHealth(req, res) {
 app.get('/api/health', handleHealth);
 app.get('/api/v1/health', handleHealth);
 
-async function handleMarkets(_req, res) {
-  res.set('Cache-Control', 'no-store');
+function handleMarkets(_req, res) {
   try {
-    res.json(await getMarketData());
-  } catch {
+    const payload = buildMarketsPayload();
+    res.set('Cache-Control', 'public, max-age=2, stale-while-revalidate=30');
+    res.json(payload);
+    refreshMarketDataInBackground();
+  } catch (error) {
+    console.error('[markets-api] Snapshot read failed:', error.message);
     res.status(503).json({
       available: false,
       partial: false,
       generatedAt: new Date().toISOString(),
-      reason: 'Market data is temporarily unavailable.',
-      nse: { available: false, providerConfigured: Boolean(process.env.MARKET_DATA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'Market data is temporarily unavailable.' },
+      reason: 'Cached market data is temporarily unavailable.',
+      nse: { available: false, providerConfigured: Boolean(process.env.MANSA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'NSE market snapshot is unavailable.' },
       forex: { available: false, status: 'unavailable', pairs: [], asOf: null },
       fixedIncome: { available: false, status: 'unavailable', treasuryBills: [], centralBankRate: null, inflation: null },
       officialSources: [],
+      marketNews: [],
+      cache: { warming: true },
     });
   }
 }
@@ -1958,7 +2008,8 @@ app.get('*', (req, res, next) => {
 
   const server = app.listen(PORT, () => {
     console.log(`FinCapita listening on :${PORT}`);
-    getMarketData().catch((error) => console.warn(`[markets] Prewarm failed: ${error.message}`));
+    refreshMarketDataInBackground();
+    setInterval(() => refreshMarketDataInBackground(), 60 * 1000);
   });
 
   function gracefulShutdown() {
