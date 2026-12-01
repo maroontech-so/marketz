@@ -50,7 +50,7 @@ const {
   initVectorTable,
 } = require('./lib/cleo-rag');
 
-const { getMarketData, getMarketDataSnapshot, refreshMarketDataInBackground, getForexData } = require('./lib/market-data');
+const { getMarketDataSnapshot, refreshMarketDataInBackground, getForexData } = require('./lib/market-data');
 
 const { completeCleoChat, getCleoStatus } = require('./lib/cleo-client');
 const { buildVectorIndex: buildCleoVectorIndex } = require('./lib/cleo-rag');
