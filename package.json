@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "start": "node --max-old-space-size=512 server.js",
-    "check": "node --check server.js && node --check lib/extract.js && node --check backfill-images.js && node --check public/core.js && node --check public/feed.js && node --check public/article.js && node --check test/image-verification.test.js",
+    "check": "node --check server.js && node --check lib/extract.js && node --check lib/market-data.js && node --check backfill-images.js && node --check public/core.js && node --check public/feed.js && node --check public/article.js && node --check public/markets.js && node --check test/image-verification.test.js && node --check test/market-snapshot.test.js",
     "test": "node --test",
     "prestart": "npm run check && npm test"
   },
