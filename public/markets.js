@@ -344,13 +344,13 @@
     if (view.loading && !view.payload) { root.innerHTML = renderSkeleton(); return; }
     if (view.error && !view.payload) { root.innerHTML = renderError(view.error); return; }
     root.innerHTML = `<div class="space-y-10 sm:space-y-12">${renderPageHeader()}${renderOverview()}${renderEquities()}${renderFixedIncome()}${renderForex()}${renderMacro()}${renderNews()}${renderSources()}</div>`;
-    initCharts();
+    scheduleCharts();
     updateClock();
     convertFX();
   }
   function chartDefaults() {
     const dark = document.documentElement.classList.contains('dark');
-    return { responsive:true, maintainAspectRatio:false, interaction:{mode:'index',intersect:false}, plugins:{legend:{labels:{color:dark?'#a1a1aa':'#52525b',boxWidth:10,usePointStyle:true}},tooltip:{backgroundColor:'#0B0B0C',padding:12,cornerRadius:8}}, scales:{x:{grid:{display:false},ticks:{color:'#71717a',maxTicksLimit:8}},y:{grid:{color:dark?'rgba(255,255,255,.06)':'rgba(0,0,0,.06)'},ticks:{color:'#71717a'}}} };
+    return { responsive:true, maintainAspectRatio:false, animation:false, interaction:{mode:'index',intersect:false}, plugins:{legend:{labels:{color:dark?'#a1a1aa':'#52525b',boxWidth:10,usePointStyle:true}},tooltip:{backgroundColor:'#0B0B0C',padding:12,cornerRadius:8}}, scales:{x:{grid:{display:false},ticks:{color:'#71717a',maxTicksLimit:8}},y:{grid:{color:dark?'rgba(255,255,255,.06)':'rgba(0,0,0,.06)'},ticks:{color:'#71717a'}}} };
   }
   function makeLineChart(id, labels, datasets, yTitle = '') {
     const canvas = document.getElementById(id);
@@ -364,6 +364,15 @@
     const now = new Date();
     const cutoff = view.macroRange === '1Y' ? new Date(now.getFullYear()-1,now.getMonth(),now.getDate()) : view.macroRange === '3Y' ? new Date(now.getFullYear()-3,now.getMonth(),now.getDate()) : null;
     return history.filter((point) => !cutoff || new Date(point.date) >= cutoff);
+  }
+  let chartsScheduled = false;
+  function scheduleCharts() {
+    if (!window.Chart || chartsScheduled) return;
+    chartsScheduled = true;
+    window.setTimeout(() => {
+      chartsScheduled = false;
+      if (view.payload && window.Chart) initCharts();
+    }, 0);
   }
   function initCharts() {
     const points = historyPoints(view.historyIndex);
@@ -400,7 +409,7 @@
     return sections.join('|');
   }
   function scheduleWarmupPoll() {
-    if (!view.payload?.cache?.warming || warmupTimer || warmupAttempts >= 60) return;
+    if (!(view.payload?.cache?.warming || view.payload?.cache?.refreshing) || warmupTimer || warmupAttempts >= 60) return;
     warmupTimer = window.setTimeout(() => {
       warmupTimer = null;
       warmupAttempts += 1;
@@ -503,7 +512,7 @@
   };
   FC.refreshPage = () => refreshMarkets(true);
   window.addEventListener('fincapita:saved', loadMarketNews);
-  window.addEventListener('fincapita:charts-ready', () => { if (view.payload && window.Chart && charts.length === 0) initCharts(); }, { once: true });
+  window.addEventListener('fincapita:charts-ready', scheduleCharts, { once: true });
   window.addEventListener('fincapita:theme', render);
   window.addEventListener('hashchange', () => { if (view.payload) scrollToHash(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshMarkets(); });
@@ -513,7 +522,7 @@
   view.refreshedAt = lastSuccessfulFetch(view.payload);
   render();
   loadMarketNews();
-  if (window.Chart && charts.length === 0) initCharts();
+  if (window.Chart && charts.length === 0) scheduleCharts();
   scheduleWarmupPoll();
   refreshMarkets();
 })();
