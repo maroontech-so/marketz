@@ -1618,7 +1618,7 @@ function handleMarkets(_req, res) {
       partial: false,
       generatedAt: new Date().toISOString(),
       reason: 'Cached market data is temporarily unavailable.',
-      nse: { available: false, providerConfigured: Boolean(process.env.MANSA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'NSE market snapshot is unavailable.' },
+      nse: { available: false, providerConfigured: Boolean(process.env.MANSA_API_KEY || process.env.MARKET_DATA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'NSE market snapshot is unavailable.' },
       forex: { available: false, status: 'unavailable', pairs: [], asOf: null },
       fixedIncome: { available: false, status: 'unavailable', treasuryBills: [], centralBankRate: null, inflation: null },
       officialSources: [],
