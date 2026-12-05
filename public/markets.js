@@ -457,7 +457,7 @@
       const nextSignature = marketPayloadSignature(payload);
       if (nextSignature !== previousSignature) render();
       else loadMarketNews();
-      if (payload?.cache?.warming) scheduleWarmupPoll();
+      if (payload?.cache?.warming || payload?.cache?.refreshing) scheduleWarmupPoll();
       else {
         warmupAttempts = 0;
         if (warmupTimer) window.clearTimeout(warmupTimer);

@@ -925,12 +925,14 @@ app.use(express.json());
 // ---------------------------------------------------------------------------
 
 function getMarketsNewsSnapshot() {
+  // Market coverage must not disappear just because an article has no
+  // verified image yet. rowToApi only exposes a first-party image URL when
+  // the stored image has passed verification; image-less articles remain text cards.
   const rows = db.prepare(
     'SELECT articles.*, (SELECT sha256 FROM article_images WHERE article_id = articles.id) AS image_sha256 ' +
-    'FROM articles WHERE articles.image_verified = 1 ' +
-    "AND articles.category IN ('equity_markets', 'fixed_income') " +
-    'AND EXISTS (SELECT 1 FROM article_images WHERE article_images.article_id = articles.id) ' +
-    'ORDER BY articles.published_at DESC LIMIT 12'
+    'FROM articles ' +
+    "WHERE articles.category IN ('equity_markets', 'fixed_income', 'private_markets', 'regulation_policy') " +
+    'ORDER BY articles.published_at DESC LIMIT 30'
   ).all();
   return rows.map(rowToApi);
 }
@@ -1616,7 +1618,7 @@ function handleMarkets(_req, res) {
       partial: false,
       generatedAt: new Date().toISOString(),
       reason: 'Cached market data is temporarily unavailable.',
-      nse: { available: false, providerConfigured: Boolean(process.env.MANSA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'NSE market snapshot is unavailable.' },
+      nse: { available: false, providerConfigured: Boolean(process.env.MANSA_API_KEY || process.env.MARKET_DATA_API_KEY), status: 'unavailable', indices: [], stocks: [], history: {}, reason: 'NSE market snapshot is unavailable.' },
       forex: { available: false, status: 'unavailable', pairs: [], asOf: null },
       fixedIncome: { available: false, status: 'unavailable', treasuryBills: [], centralBankRate: null, inflation: null },
       officialSources: [],
