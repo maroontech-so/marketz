@@ -184,7 +184,7 @@
     const saved = isSaved(article.id);
     return `<article class="group rounded-2xl border border-[#E5E7EB] dark:border-zinc-800 bg-white dark:bg-[#12141A] overflow-hidden flex flex-col justify-between hover:shadow-lg hover:-translate-y-0.5 transition-all">
       <a href="${articleUrl(article.id)}" class="block">
-        <div class="aspect-video w-full overflow-hidden bg-[#F5F5F7] dark:bg-zinc-900">${articleImage(article)}</div>
+        ${article.imageUrl ? `<div class="aspect-video w-full overflow-hidden bg-[#F5F5F7] dark:bg-zinc-900">${articleImage(article)}</div>` : ''}
         <div class="p-5">
           <div class="flex items-center gap-2 text-xs mb-2 flex-wrap"><span class="font-semibold text-[#FF4D1C]">${escHtml(article.categoryLabel)}</span><span class="text-zinc-400">·</span><span class="text-zinc-500 dark:text-zinc-400">${escHtml(article.relativeTime)}</span><span class="text-zinc-400">·</span>${sourceByline(article)}</div>
           <h3 class="font-display font-bold text-lg leading-snug text-[#111315] dark:text-white group-hover:text-[#FF4D1C] transition-colors line-clamp-2">${escHtml(article.title)}</h3>
